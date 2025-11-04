@@ -10,6 +10,12 @@ import 'package:intl/intl.dart';
 import 'dart:convert';
 import 'dart:math';
 
+// Imports for QR sharing
+import 'package:qr_flutter/qr_flutter.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
+import 'dart:async';
+
+
 class LoadingPage extends StatefulWidget {
   const LoadingPage({super.key});
 
@@ -59,7 +65,7 @@ class _LoadingPageState extends State<LoadingPage> {
                 children: [
                   SizedBox(
                     height: 220,
-                    child: Image.asset('assets/tess.gif'),
+                    child: Image.asset('assets/tess.gif'), // Make sure this asset exists
                   ),
                   const SizedBox(height: 24),
                   const Text('Authenticating...'),
@@ -84,7 +90,7 @@ class _LoadingPageState extends State<LoadingPage> {
                     children: [
                       SizedBox(
                         height: 220,
-                        child: Image.asset('assets/tess.gif'),
+                        child: Image.asset('assets/tess.gif'), // Make sure this asset exists
                       ),
                       const SizedBox(height: 24),
                       const Text('Loading...'),
@@ -201,6 +207,24 @@ class GeoNote {
             json['triggerDate'] != null ? DateTime.parse(json['triggerDate']) : null,
         hasBeenViewed: json['hasBeenViewed'] ?? false,
       );
+
+  // Helper method for generating QR code JSON
+  String toShareJson() {
+    final Map<String, dynamic> data = {
+      // 'c' = content, 'i' = iv, 'm' = mode
+      'c': encryptedContent,
+      'i': iv,
+      'm': mode,
+      // 'l_lat' = lat, 'l_lng' = lng
+      'l_lat': location?.latitude,
+      'l_lng': location?.longitude,
+      // 't' = triggerDate
+      't': triggerDate?.toIso8601String(),
+    };
+    // Remove null values to keep the JSON string smaller
+    data.removeWhere((key, value) => value == null);
+    return jsonEncode(data);
+  }
 }
 
 class NotesService {
@@ -235,6 +259,43 @@ class NotesService {
       mode: mode,
       isForSelf: isForSelf,
       triggerDate: triggerDate,
+    );
+
+    final box = await Hive.openBox<String>(_notesBox);
+    await box.put(note.id, jsonEncode(note.toJson()));
+  }
+
+  static Future<void> importNote(String jsonString) async {
+    final Map<String, dynamic> data = jsonDecode(jsonString);
+
+    // Validate required fields
+    if (data['c'] == null || data['i'] == null || data['m'] == null) {
+      throw Exception('Invalid note data. Missing required fields.');
+    }
+
+    // Test decryption. This will fail if the QR code is not
+    // from this app (i.e., wrong encryption key).
+    // This is a crucial validation step.
+    try {
+      final iv = encrypt.IV.fromBase64(data['i']);
+      final encrypted = encrypt.Encrypted.fromBase64(data['c']);
+      _encrypter.decrypt(encrypted, iv: iv);
+    } catch (e) {
+      throw Exception('Decryption failed. Note may be from an incompatible app.');
+    }
+
+    final note = GeoNote(
+      id: _generateId(), // Generate a new ID
+      encryptedContent: data['c'],
+      iv: data['i'],
+      mode: data['m'],
+      location: (data['l_lat'] != null && data['l_lng'] != null)
+          ? LatLng(data['l_lat'], data['l_lng'])
+          : null,
+      triggerDate: data['t'] != null ? DateTime.parse(data['t']) : null,
+      createdAt: DateTime.now(), // Set new creation date
+      isForSelf: false, // Mark as a shared note
+      hasBeenViewed: false,
     );
 
     final box = await Hive.openBox<String>(_notesBox);
@@ -581,6 +642,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _scanAndImportNote() async {
+    // Navigate to the scanner page and wait for a result
+    final dynamic result = await Navigator.push(
+      context,
+      MaterialPageRoute(builder: (context) => const ScannerPage()),
+    );
+
+    if (result == true && mounted) {
+      _showSnackBar('Note imported successfully!');
+      await _loadNotes(); // Refresh the notes list
+      _checkForAvailableNotes(); // Check if the new note is available
+    } else if (result == false && mounted) {
+      _showSnackBar('Failed to import note. Invalid or incompatible QR code.', isError: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_isLoading) return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -638,6 +715,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   ),
                 ),
             ],
+          ),
+          IconButton(
+            onPressed: _scanAndImportNote,
+            icon: const Icon(Icons.qr_code_scanner),
           ),
           IconButton(
             onPressed: _getCurrentLocation,
@@ -816,6 +897,13 @@ class _NotesListPageState extends State<NotesListPage> {
           ),
         ),
         actions: [
+          TextButton(
+            onPressed: () {
+              Navigator.pop(context); // Close the view dialog
+              _showShareQrDialog(note); // Show the QR dialog
+            },
+            child: const Text('Share'),
+          ),
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Close')),
           TextButton(
             onPressed: () async {
@@ -826,6 +914,42 @@ class _NotesListPageState extends State<NotesListPage> {
               });
             },
             child: const Text('Delete', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showShareQrDialog(GeoNote note) {
+    final String shareData = note.toShareJson();
+
+    showDialog(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Share Note'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text(
+              'Let another app user scan this code to import the note.',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 20),
+            SizedBox(
+              width: 250,
+              height: 250,
+              child: QrImageView(
+                data: shareData,
+                version: QrVersions.auto,
+                size: 250.0,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Done'),
           ),
         ],
       ),
@@ -853,7 +977,9 @@ class _NotesListPageState extends State<NotesListPage> {
                 note.location!.latitude,
                 note.location!.longitude,
               );
-        message += '• You are ${distance.toStringAsFixed(0)} meters away from the target location\n';
+        if (distance > 100) { // Only add if it's the reason
+          message += '• You are ${distance.toStringAsFixed(0)} meters away from the target location (100m required)\n';
+        }
       }
     }
 
@@ -961,5 +1087,56 @@ class _NotesListPageState extends State<NotesListPage> {
               },
             ),
     );
+  }
+}
+
+
+class ScannerPage extends StatefulWidget {
+  const ScannerPage({super.key});
+
+  @override
+  State<ScannerPage> createState() => _ScannerPageState();
+}
+
+class _ScannerPageState extends State<ScannerPage> {
+  bool _isProcessing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Scan Note QR Code')),
+      body: MobileScanner(
+        onDetect: (capture) {
+          if (_isProcessing) return; // Don't process multiple times
+          
+          final String? data = capture.barcodes.first.rawValue;
+          if (data == null) {
+            _handleScanResult(false); // No data
+            return;
+          }
+          
+          setState(() => _isProcessing = true);
+          _importScannedNote(data);
+        },
+      ),
+    );
+  }
+
+  void _handleScanResult(bool success) {
+    if (mounted) {
+      Navigator.pop(context, success);
+    }
+  }
+
+  Future<void> _importScannedNote(String data) async {
+    try {
+      // The importNote service will attempt to decrypt.
+      // This will throw an error if the key is wrong or data is invalid.
+      await NotesService.importNote(data);
+      _handleScanResult(true); // Pop with success
+    } catch (e) {
+      // Decryption failed or JSON was invalid
+      _handleScanResult(false); // Pop with failure
+    }
   }
 }
